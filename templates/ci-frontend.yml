@@ -1,0 +1,46 @@
+# ---------------------------------------------------------------------------
+# CI template for trello-frontend
+#
+# HOW TO USE:
+#   Copy this file into the trello-frontend repo at:
+#     trello-frontend/.github/workflows/ci.yml
+#   Commit it from inside trello-frontend (not from trello-infra).
+#
+# This file lives in trello-infra/templates/ as a reference only; GitHub
+# Actions does NOT pick it up from here.
+# ---------------------------------------------------------------------------
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+
+    env:
+      NEXT_PUBLIC_API_URL: http://localhost:3001/api/v1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type check
+        run: npm run type-check
+
+      - name: Build
+        run: npm run build
