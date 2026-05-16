@@ -1,19 +1,10 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# TrelloLite - PROD deploy script
+# TrelloLite - PROD deploy script (runs ON the VPS PROD)
 #
-# WHERE THIS LIVES:
-#   This script lives ON the VPS PROD (alias: my-vps-prod, user: deploy) at:
-#     ~/deploy/prod.sh
-#   Do NOT run it from your local machine. SSH into the VPS first.
-#
-# WHAT IT DOES:
-#   Deploys a STABLE tag (vX.Y.Z, no -rc suffix) to PROD. Refuses any tag
-#   that looks like an rc candidate. Requires explicit confirmation.
-#
-# TAG CONVENTION:
-#   PROD only accepts stable tags. The same commit must already have been
-#   tested on DEV with the matching -rc tag.
+# Same shape as dev.sh but enforces STABLE tag (no -rc) and requires
+# typing DEPLOY to confirm. Use only after the rc has been smoke-tested
+# on DEV.
 # ---------------------------------------------------------------------------
 
 set -euo pipefail
@@ -21,79 +12,72 @@ set -euo pipefail
 usage() {
   cat <<EOF
 Usage: $0 <repo> <tag>
-
   repo : trello-backend | trello-frontend
-  tag  : STABLE tag, e.g. v0.1.0 (NO -rc suffix)
-
-Example:
-  $0 trello-backend v0.1.0
+  tag  : stable tag (NO -rc suffix), e.g. v0.1.0
 EOF
   exit 1
 }
 
-if [[ $# -lt 2 ]]; then
-  usage
-fi
-
+[[ $# -ge 2 ]] || usage
 REPO="$1"
 TAG="$2"
 
 case "$REPO" in
   trello-backend|trello-frontend) ;;
-  *)
-    echo "ERROR: unknown repo '$REPO' (expected trello-backend or trello-frontend)"
-    usage
-    ;;
+  *) echo "ERROR: unknown repo '$REPO'"; usage ;;
 esac
 
 if [[ "$TAG" == *-rc* ]]; then
-  echo "ERROR: '$TAG' looks like a release-candidate tag."
-  echo "       PROD only accepts stable tags (no -rc suffix)."
+  echo "ERROR: prod.sh rejects rc tags. Promote with: git tag $TAG && git push origin $TAG"
   exit 1
 fi
 
-cat <<'BANNER'
-============================================================
-  WARNING: PROD DEPLOY
-============================================================
-You are about to deploy to PRODUCTION.
-Make sure the matching -rc tag has been tested on DEV.
-BANNER
+cat <<BANNER
 
-echo "  repo : $REPO"
-echo "  tag  : $TAG"
-echo "============================================================"
+================================================================
+  WARNING: about to deploy $REPO -> $TAG to PRODUCTION.
+  This will restart the live process and apply any DB changes.
+================================================================
+BANNER
 
 read -r -p "Type 'DEPLOY' to confirm: " confirm
 [[ "$confirm" == "DEPLOY" ]] || { echo "Aborted."; exit 1; }
 
 APP_DIR="$HOME/apps/$REPO"
-if [[ ! -d "$APP_DIR" ]]; then
-  echo "ERROR: $APP_DIR does not exist. Clone the repo there first."
-  exit 1
-fi
+[[ -d "$APP_DIR" ]] || { echo "ERROR: $APP_DIR not found."; exit 1; }
 
 cd "$APP_DIR"
 
 echo "==> Fetching tags"
-git fetch --tags
+git fetch --tags --prune --force
 
 echo "==> Checking out $TAG"
-git checkout "$TAG"
+git checkout --detach "$TAG"
 
-echo "==> Installing dependencies"
-npm ci --omit=dev || npm ci
+echo "==> npm ci"
+npm ci --no-audit --no-fund
 
 if [[ "$REPO" == "trello-backend" ]]; then
-  echo "==> Running prisma migrate deploy"
+  echo "==> prisma generate + migrate deploy"
+  npx prisma generate
   npx prisma migrate deploy
-else
-  echo "==> Building frontend"
+  rm -rf dist tsconfig.tsbuildinfo
   npm run build
+  if pm2 describe trello-backend > /dev/null 2>&1; then
+    pm2 restart trello-backend --update-env
+  else
+    pm2 start dist/main.js --name trello-backend --time
+  fi
+else
+  npm run build
+  if pm2 describe trello-frontend > /dev/null 2>&1; then
+    pm2 restart trello-frontend --update-env
+  else
+    pm2 start npm --name trello-frontend --time -- start
+  fi
 fi
 
-echo "==> Restarting pm2 process: $REPO"
-pm2 restart "$REPO" || pm2 start ecosystem.config.js --only "$REPO"
+pm2 save > /dev/null
 
 echo ""
-echo "OK: $REPO deployed to PROD at tag $TAG ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+echo "OK: $REPO -> $TAG deployed to PROD at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

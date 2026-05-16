@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# TrelloLite - DEV deploy script
+# TrelloLite - DEV deploy script (runs ON the VPS DEV, user: deploy)
 #
-# WHERE THIS LIVES:
-#   This script lives ON the VPS DEV (alias: my-vps-dev, user: deploy) at:
-#     ~/deploy/dev.sh
-#   Do NOT run it from your local machine. SSH into the VPS first.
+# WHAT IT DOES
+#   For one repo (backend or frontend), fetches the given rc tag, installs,
+#   builds, runs DB sync (backend only), restarts pm2 process.
 #
-# WHAT IT DOES:
-#   Pulls a release-candidate tag (vX.Y.Z-rc) into the target repo under
-#   ~/apps/<repo>, installs deps, runs migrations (backend) or builds
-#   (frontend), then restarts the pm2 process.
+# WHERE IT LIVES
+#   Canonical copy is in the trello-infra repo. On the VPS it is reachable as
+#     ~/apps/trello-infra/deploy/dev.sh
+#   You may symlink it to ~/deploy/dev.sh for convenience.
 #
-# TAG CONVENTION:
-#   On DEV we deploy the rc candidate (e.g. v0.1.0-rc). Only after smoke
-#   test on DEV passes do we cut the stable tag (v0.1.0) and deploy to PROD.
+# USAGE
+#   dev.sh <repo> <tag>
+#     repo : trello-backend | trello-frontend
+#     tag  : a release-candidate tag like v0.1.0-rc.2  (must end with -rc*)
+#
+# DB NOTE
+#   We currently use `prisma db push` because there are no migration files
+#   yet. When migrations land, swap to `prisma migrate deploy`.
 # ---------------------------------------------------------------------------
 
 set -euo pipefail
@@ -22,58 +26,67 @@ set -euo pipefail
 usage() {
   cat <<EOF
 Usage: $0 <repo> <tag>
-
   repo : trello-backend | trello-frontend
-  tag  : release-candidate tag, e.g. v0.1.0-rc
-
-Example:
-  $0 trello-backend v0.1.0-rc
+  tag  : release-candidate, e.g. v0.1.0-rc.2 (must contain -rc)
 EOF
   exit 1
 }
 
-if [[ $# -lt 2 ]]; then
-  usage
-fi
-
+[[ $# -ge 2 ]] || usage
 REPO="$1"
 TAG="$2"
 
 case "$REPO" in
   trello-backend|trello-frontend) ;;
-  *)
-    echo "ERROR: unknown repo '$REPO' (expected trello-backend or trello-frontend)"
-    usage
-    ;;
+  *) echo "ERROR: unknown repo '$REPO'"; usage ;;
 esac
 
-APP_DIR="$HOME/apps/$REPO"
-if [[ ! -d "$APP_DIR" ]]; then
-  echo "ERROR: $APP_DIR does not exist. Clone the repo there first."
+if [[ "$TAG" != *-rc* ]]; then
+  echo "ERROR: dev.sh only accepts rc tags (got '$TAG'). Use prod.sh for stable tags."
   exit 1
 fi
 
+APP_DIR="$HOME/apps/$REPO"
+[[ -d "$APP_DIR" ]] || { echo "ERROR: $APP_DIR not found. Clone the repo first."; exit 1; }
+
 cd "$APP_DIR"
 
-echo "==> Fetching tags"
-git fetch --tags
+echo "==> [$(date -u +%H:%M:%SZ)] Fetching tags for $REPO"
+git fetch --tags --prune --force
 
 echo "==> Checking out $TAG"
-git checkout "$TAG"
+git checkout --detach "$TAG"
 
-echo "==> Installing dependencies"
-npm ci --omit=dev || npm ci
+echo "==> Installing deps (full, includes devDeps)"
+npm ci --no-audit --no-fund
 
 if [[ "$REPO" == "trello-backend" ]]; then
-  echo "==> Running prisma migrate deploy"
-  npx prisma migrate deploy
-else
-  echo "==> Building frontend"
+  echo "==> prisma generate"
+  npx prisma generate
+  echo "==> prisma db push (no migration files yet)"
+  npx prisma db push --accept-data-loss
+  echo "==> Clean build"
+  rm -rf dist tsconfig.tsbuildinfo
   npm run build
+  test -f dist/main.js || { echo "ERROR: dist/main.js missing after build"; exit 1; }
+  echo "==> pm2 restart/start trello-backend"
+  if pm2 describe trello-backend > /dev/null 2>&1; then
+    pm2 restart trello-backend --update-env
+  else
+    pm2 start dist/main.js --name trello-backend --time
+  fi
+else
+  echo "==> next build"
+  npm run build
+  echo "==> pm2 restart/start trello-frontend"
+  if pm2 describe trello-frontend > /dev/null 2>&1; then
+    pm2 restart trello-frontend --update-env
+  else
+    pm2 start npm --name trello-frontend --time -- start
+  fi
 fi
 
-echo "==> Restarting pm2 process: $REPO"
-pm2 restart "$REPO" || pm2 start ecosystem.config.js --only "$REPO"
+pm2 save > /dev/null
 
 echo ""
-echo "OK: $REPO deployed to DEV at tag $TAG ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+echo "OK: $REPO -> $TAG deployed to DEV at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
